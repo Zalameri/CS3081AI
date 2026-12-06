@@ -1,0 +1,15 @@
+operator: UC-02 rendered
+operator: UC-03 rendered
+unsafe approval disabled in UI
+operator: UC-04 rendered
+operator: UC-05 rendered
+engineer: UC-06 rendered
+engineer: UC-07 rendered
+technician: UC-08 rendered
+maintenance verification and guarded resolution
+admin: UC-01 rendered
+admin: UC-09 rendered
+manager: UC-07 rendered
+manager: UC-10 rendered
+390 px mobile: no page overflow
+Browser checks passed; no uncaught JavaScript errors.

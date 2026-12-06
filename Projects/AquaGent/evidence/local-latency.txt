@@ -1,0 +1,26 @@
+Single local HTTP smoke pass, seeded demo data, SQLite; not load test.
+role | endpoint | milliseconds | HTTP status
+operator | login | 40.2 | 200
+operator | monitor | 3.5 | 200
+operator | plans | 3.6 | 200
+operator | alerts | 1.9 | 200
+operator | daily | 2.4 | 200
+engineer | login | 40.7 | 200
+engineer | monitor | 2.8 | 200
+engineer | plans | 3.1 | 200
+engineer | report | 5.3 | 200
+engineer | quality | 1.8 | 200
+engineer | history | 2.0 | 200
+technician | login | 38.8 | 200
+technician | monitor | 8.6 | 200
+technician | alerts | 2.6 | 200
+technician | diagnostics | 1.8 | 200
+technician | history | 1.9 | 200
+admin | login | 37.1 | 200
+admin | admin | 2.4 | 200
+admin | audit | 2.0 | 200
+manager | login | 36.7 | 200
+manager | daily | 2.4 | 200
+manager | report | 4.0 | 200
+manager | quality | 1.6 | 200
+manager | alerts | 1.6 | 200

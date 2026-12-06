@@ -1,6 +1,7 @@
 """Uncertainty -> CSP -> scoring -> operator decision (UI)."""
 from .model import Inputs, validate, ENERGY_RATE_KWH, METHODS, predicted_water_liters
 from .uncertainty import fog_posterior
+from .strategies import forecast
 from .csp import solve_csp, failed_constraints
 
 
@@ -20,7 +21,7 @@ def evaluate(data: Inputs):
     candidates = []
     for candidate in assignments:
         method, hours = candidate['method'], candidate['hours']
-        water = predicted_water_liters(method, data, hours, p_fog)
+        water = forecast(method, data, hours, p_fog)
         energy = round(hours * ENERGY_RATE_KWH[method], 3)
         # Heuristic: maximize modeled collection while softly discounting
         # use of the *available* demo energy budget. The ratio is dimensionless.
