@@ -37,6 +37,6 @@ for collecting water from air. It uses **Bayesian inference** to estimate fog fr
 evidence and a **constraint satisfaction** search to keep only plans that respect safety, time and energy
 limits. Built with Python and Streamlit, with 45 unit tests.
 
-Code: [`Projects/AquaGent/`](Projects/AquaGent/) · Web version (CS3151): [Zalameri/aquagent](https://github.com/Zalameri/aquagent)
+Code: [`Projects/AquaGent/`](Projects/AquaGent/) · Standalone repository: [Zalameri/aquagent](https://github.com/Zalameri/aquagent) · Web version (CS3151): [Software-Engineering](https://github.com/Zalameri/Software-Engineering/tree/main/Project/AquaGent_Web)
 
 The Lab 1 market study for Software Engineering lives in the `Software-Engineering` repository.

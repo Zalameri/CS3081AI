@@ -10,7 +10,7 @@
 
 CS3081 Artificial Intelligence · Effat University · Fall 2026 · Instructor: Dr. Naila Marir
 
-> This folder is the **CS3081 Artificial Intelligence** version. The later full-stack web version for CS3151 Software Engineering is in [Zalameri/aquagent](https://github.com/Zalameri/aquagent).
+> This folder is the **CS3081 Artificial Intelligence** version. The later full-stack web version for CS3151 Software Engineering is in [Software-Engineering/Project/AquaGent_Web](https://github.com/Zalameri/Software-Engineering/tree/main/Project/AquaGent_Web). Standalone repository: [Zalameri/aquagent](https://github.com/Zalameri/aquagent).
 
 **[🌐 Interactive demo](https://zalameri.github.io/aquagent/)** · **[📁 Portfolio case study](https://zalameri.github.io/project.html?p=aquagent)** · **[📄 Technical report (PDF)](report/AquaGent_ACL_Report.pdf)**
 
