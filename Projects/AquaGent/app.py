@@ -1,259 +1,793 @@
-import os, json, hashlib, secrets, hmac, time
-from datetime import datetime, timezone, timedelta
-from zoneinfo import ZoneInfo
-from pathlib import Path
-from fastapi import FastAPI, HTTPException, Request, Response, Depends
-from fastapi.staticfiles import StaticFiles
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Text, select, insert, update, delete
-from pydantic import BaseModel, Field
-from typing import Literal
-from src.model import Inputs, METHODS, ENERGY_RATE_KWH, predicted_water_liters
+
+"""AquaGent - Bayesian Uncertainty + CSP"""
+
+import csv
+import io
+from datetime import datetime
+
+import streamlit as st
+
 from src.decision import evaluate
-from src.csp import failed_constraints
-from src.uncertainty import fog_posterior
-ROLES={'operator':'Plant Operator','engineer':'Site Engineer','technician':'Maintenance Technician','admin':'System Administrator','manager':'Site Manager / Water Customer'}
-UC={'operator':[1,2,3,4,5],'engineer':[1,6,7],'technician':[1,8],'admin':[1,9],'manager':[1,7,10]}
-from storage import engine, meta, tables, projection
-from src.strategies import forecast
-from services import call, plan_compute, source_snapshot
-def now(): return datetime.now(timezone.utc).isoformat()
-def day(): return datetime.now(ZoneInfo('Asia/Riyadh')).date().isoformat()
-def uid(): return secrets.token_hex(12)
-def get(c,t,k):
- r=c.execute(select(tables[t].c.payload).where(tables[t].c.id==k)).first(); return json.loads(r[0]) if r else None
-def rows(c,t): return [json.loads(x[0]) for x in c.execute(select(tables[t].c.payload))]
-def put(c,t,k,v):
- v={'id':k,**v}; payload=json.dumps(v,allow_nan=False); q=tables[t]; values={"payload":payload,**projection(t,v)}; r=c.execute(update(q).where(q.c.id==k).values(**values));
- if not r.rowcount: c.execute(insert(q).values(id=k,**values))
- return v
-def add(c,t,v): return put(c,t,uid(),v)
-def pw(password,salt=None):
- salt=salt or secrets.token_hex(16); return salt+':'+hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(salt),210000).hex()
-def audit(c,u,action): add(c,'audit_logs',{'actor':u,'action':action,'occurred_at':now()})
-def public(u): return {k:v for k,v in u.items() if k!='password'}
-def seed():
- with engine.begin() as c:
-  if get(c,'security_settings','policy'): return
-  put(c,'security_settings','policy',{'session_minutes':60})
-  for r,label in ROLES.items():
-   put(c,'roles',r,{'name':label}); put(c,'users',r,{'email':r+'@aquagent.demo','name':label,'role':r,'active':True,'password':pw(os.getenv('DEMO_PASSWORD','AquaDemo!2026'))})
-  for k,name,kind,value,unit in [('fog','Fog collector','equipment',1,'status'),('mof','MOF bed','equipment',1,'status'),('tank','Tank level','sensor',42,'%'),('battery','Battery energy','sensor',5,'kWh'),('fog_sensor','Fog observation','sensor',1,'boolean'),('wind','Wind speed','sensor',2,'m/s')]:
-   put(c,'devices',k,{'name':name,'kind':kind,'active':True}); put(c,'telemetry',k,{'device':k,'value':value,'unit':unit,'time':now(),'status':'Online'})
-  put(c,'weather_readings','latest',{'temperature':28,'humidity':78,'time':now(),'source':'Weather Data Source (simulated)'})
-  for i in range(7):
-   d=(datetime.fromisoformat(day())-timedelta(days=i)).date().isoformat(); put(c,'water_production',d,{'day':d,'liters':round(8.2+i*.4,2)}); put(c,'demand_targets',d,{'day':d,'liters':10,'approved':True}); put(c,'energy_readings',d,{'day':d,'kwh':round(2+i*.1,2)})
-  add(c,'water_quality_samples',{'parameter':'pH','value':7.1,'unit':'pH','time':now(),'status':'Recorded • unverified for potable use'})
-  add(c,'water_quality_samples',{'parameter':'TDS','value':112,'unit':'mg/L','time':now(),'status':'Recorded • unverified for potable use'})
-seed()
-app=FastAPI(title='AquaGent API')
-def fail(code,msg): raise HTTPException(code,msg)
-def auth(request:Request):
- token=request.cookies.get('aq_session'); key=hashlib.sha256(token.encode()).hexdigest() if token else ''
- with engine.begin() as c:
-  s=get(c,'sessions',key); policy=get(c,'security_settings','policy'); u=get(c,'users',s['user']) if s else None
-  if not u or not u['active'] or time.time()-s['created']>policy['session_minutes']*60: fail(401,'Sign in required')
-  return public(u)
-def allowed(*roles):
- def check(u=Depends(auth)):
-  if u['role'] not in roles: fail(403,'Permission denied')
-  return u
- return check
-class Login(BaseModel): email:str; password:str
-@app.post('/api/login')
-def login(b:Login,response:Response):
- with engine.begin() as c:
-  u=next((x for x in rows(c,'users') if x['email'].lower()==b.email.lower()),None)
-  if not u or not u['active'] or not hmac.compare_digest(u['password'],pw(b.password,u['password'].split(':')[0])): fail(401,'Invalid or inactive credentials')
-  token=secrets.token_urlsafe(32); put(c,'sessions',hashlib.sha256(token.encode()).hexdigest(),{'user':u['id'],'created':time.time()}); audit(c,u['id'],'login'); response.set_cookie('aq_session',token,httponly=True,samesite='strict',secure=os.getenv('COOKIE_SECURE')=='1'); return public(u)
-@app.post('/api/logout')
-def logout(request:Request,response:Response):
- with engine.begin() as c:
-  token=request.cookies.get('aq_session');
-  if token: c.execute(delete(tables['sessions']).where(tables['sessions'].c.id==hashlib.sha256(token.encode()).hexdigest()))
- response.delete_cookie('aq_session'); return {'ok':True}
-@app.get('/api/me')
-def me(u=Depends(auth)): return {**u,'role_name':ROLES[u['role']],'use_cases':UC[u['role']]}
-def fresh(x): return bool(x and x.get('valid',True) and x.get('time') and (datetime.now(timezone.utc)-datetime.fromisoformat(x['time'])).total_seconds() < 900)
-def record(c,t,k,v):
- old=get(c,t,k)
- if old: add(c,t,{**{x:y for x,y in old.items() if x!='id'},'archived':True})
- return put(c,t,k,{**v,'archived':False})
-def local_date(ts): return datetime.fromisoformat(ts).astimezone(ZoneInfo('Asia/Riyadh')).date().isoformat()
-def readings(c):
- return [{**d,'reading':(r if fresh(r:=get(c,'telemetry',d['id'])) and d['active'] else None)} for d in rows(c,'devices')]
-@app.get('/api/monitor')
-def monitor(u=Depends(allowed('operator','engineer','technician'))):
- with engine.begin() as c:
-  w=get(c,'weather_readings','latest'); return {'weather':w if fresh(w) else None,'devices':readings(c)}
-class Scenario(BaseModel):
- mode:Literal['normal','threshold','missing','offline']
- temperature:float=Field(default=28,ge=-30,le=65)
- humidity:float=Field(default=78,ge=0,le=100)
- tank:float=Field(default=42,ge=0,le=100)
- energy:float=Field(default=5,ge=0,le=1000)
- wind:float=Field(default=2,ge=0,le=30)
- fog:Literal[0,1]|None=1
-class EventBus:
- def __init__(self): self.observers=[]
- def subscribe(self,fn): self.observers.append(fn)
- def publish(self,event):
-  for fn in self.observers:
-   try: fn(event)
-   except Exception: pass
-bus=EventBus()
-recent_notifications=[]
-def notify(e):
- recent_notifications.append({'id':e['id'],'severity':e['severity']}); del recent_notifications[:-100]
-def track_service_impact(e):
- if e['service_impact']: service_notifications.append(e['id']); del service_notifications[:-100]
-service_notifications=[]
-bus.subscribe(notify); bus.subscribe(track_service_impact)
-def alert(c,device,kind):
- old=next((a for a in rows(c,'alarms') if a['device']==device and a['kind']==kind and a['status']=='Active'),None)
- if old:return old
- key=device+'-'+kind+'-'+uid()
- e=put(c,'alarms',key,{'device':device,'kind':kind,'severity':'High','occurred_at':now(),'status':'Active','service_impact':True}); add(c,'diagnostic_logs',{'device':device,'message':kind,'occurred_at':now()}); bus.publish(e); return e
-@app.post('/api/simulation')
-def simulation(b:Scenario,u=Depends(allowed('operator'))):
- try: snapshot=call('GATEWAY_URL','/snapshot',b.model_dump(),source_snapshot)
- except Exception: fail(503,'Simulator unavailable; no data changed')
- with engine.begin() as c:
-  record(c,'weather_readings','latest',snapshot['weather'])
-  for k,v in snapshot['readings'].items(): record(c,'telemetry',k,v)
-  for device,kind in snapshot['alarms']: alert(c,device,kind)
-  audit(c,u['id'],'simulation '+b.mode); return {'mode':b.mode}
-def checks(c):
- w=get(c,'weather_readings','latest'); r={d['id']:d['reading'] for d in readings(c)}
- return {'Weather freshness':'PASS' if fresh(w) else 'UNKNOWN','Required telemetry':'PASS' if all(r.get(k) for k in ['tank','battery','fog','mof','wind']) else 'UNKNOWN','Tank capacity':('PASS' if r['tank']['value']<95 else 'FAIL') if r.get('tank') else 'UNKNOWN','Equipment online':('PASS' if all(r[k]['status']=='Online' for k in ['fog','mof']) else 'FAIL') if all(r.get(k) for k in ['fog','mof']) else 'UNKNOWN','Energy availability':('PASS' if r['battery']['value']>0 else 'FAIL') if r.get('battery') else 'UNKNOWN'}
-class PlanRequest(BaseModel):
- hours:Literal[1,2,4,8]=4
- mesh_area_m2:float=Field(default=2,gt=0,le=10000)
- mesh_efficiency:float=Field(default=.3,ge=0,le=1)
- fog_lwc_g_m3:float=Field(default=.2,ge=0,le=10)
- mof_mass_kg:float=Field(default=1,gt=0,le=10000)
-@app.post('/api/plans')
-def create_plan(b:PlanRequest,u=Depends(allowed('operator'))):
- with engine.begin() as c:
-  ck=checks(c); w=get(c,'weather_readings','latest') or {}; r={d['id']:d['reading'] for d in readings(c)}
-  val=lambda k: r[k]['value'] if r.get(k) else None
-  inp=Inputs(humidity=w.get('humidity'),temperature_c=w.get('temperature'),fog_observed=bool(val('fog_sensor')) if val('fog_sensor') is not None else None,energy_budget_kwh=val('battery'),max_hours=b.hours,safety_ok=all(x=='PASS' for x in ck.values()),wind_m_s=val('wind'),mesh_area_m2=b.mesh_area_m2,mesh_efficiency=b.mesh_efficiency,fog_lwc_g_m3=b.fog_lwc_g_m3,mof_mass_kg=b.mof_mass_kg)
-  from dataclasses import asdict
-  try: computed=call('WORKER_URL','/compute',asdict(inp),plan_compute)
-  except Exception: fail(503,'Planning Worker unavailable; no plan created')
-  window_start=now(); window_end=(datetime.fromisoformat(window_start)+timedelta(hours=b.hours)).isoformat(); snap=add(c,'planning_inputs',{'inputs':asdict(inp),'created':window_start,'window_end':window_end,'window_hours':b.hours}); result=computed['result']; forecasts=[add(c,'forecasts',{'input_id':snap['id'],**f}) for f in computed['forecasts']]
-  selected=result['recommended']; selected_forecast=None
-  if selected:
-   selected_forecast=next((f for f in forecasts if f['method']==selected['method'] and f['hours']==selected['hours']),None)
-   if not selected_forecast: selected_forecast=add(c,'forecasts',{'input_id':snap['id'],'method':selected['method'],'hours':selected['hours'],'liters':selected['water_liters_demo'],'kwh':selected['energy_kwh_demo']})
-  plan=add(c,'operating_plans',{'forecast_id':selected_forecast['id'] if selected_forecast else None,'device_id':('fog' if selected['method']=='Fog Collector' else 'mof') if selected else None,'input_id':snap['id'],'created':window_start,'window_end':window_end,'state':'Pending' if result['recommended'] else 'No Safe Option','result':result,'forecasts':forecasts,'checks':ck,'dispatch':'Not dispatched'}); [add(c,'safety_checks',{'plan_id':plan['id'],'rule_name':k,'result':v,'checked_at':now()}) for k,v in ck.items()]; audit(c,u['id'],'plan '+plan['id']); return plan
-@app.get('/api/plans')
-def plans(u=Depends(allowed('operator','engineer'))):
- with engine.begin() as c: return sorted([{**p,'current_checks':checks(c)} for p in rows(c,'operating_plans')],key=lambda p:p['created'],reverse=True)
-@app.get('/api/plans/{key}')
-def plan_detail(key:str,u=Depends(allowed('operator','engineer'))):
- with engine.begin() as c:
-  p=get(c,'operating_plans',key)
-  if not p: fail(404,'Plan not found')
-  return {**p,'current_checks':checks(c)}
-class Decision(BaseModel): decision:Literal['Approved','Rejected']
-@app.post('/api/plans/{key}/decision')
-def decide(key:str,b:Decision,u=Depends(allowed('operator'))):
- with engine.begin() as c:
-  # Lock record for PostgreSQL; SQLite serializes writes, CAS guards duplicates.
-  q=tables['operating_plans']; raw=c.execute(select(q.c.payload).where(q.c.id==key).with_for_update()).first(); p=json.loads(raw[0]) if raw else None
-  if not p or p['state']!='Pending': fail(409,'Exact pending plan required')
-  if b.decision=='Approved':
-   ck=checks(c); snap=get(c,'planning_inputs',p['input_id']); inp=Inputs(**snap['inputs']); r={d['id']:d['reading'] for d in readings(c)}; w=get(c,'weather_readings','latest') or {}; selected=p['result']['recommended']; fog=r.get('fog_sensor'); wind=r.get('wind'); battery=r.get('battery');
-   from dataclasses import replace
-   current_input=replace(inp,humidity=w.get('humidity'),temperature_c=w.get('temperature'),energy_budget_kwh=battery['value'] if battery else None,wind_m_s=wind['value'] if wind else None,fog_observed=bool(fog['value']) if fog else None,safety_ok=all(v=='PASS' for v in ck.values()))
-   if not all(v=='PASS' for v in ck.values()): fail(409,'Current safety FAIL or UNKNOWN — approval blocked')
-   from src.model import validate
-   if validate(current_input): fail(409,'Invalid current data — approval blocked')
-   probability=fog_posterior(current_input.fog_observed,current_input.prior_fog,current_input.sensor_sensitivity,current_input.sensor_specificity)
-   if failed_constraints(selected['method'],selected['hours'],current_input,probability): fail(409,'Current safety FAIL or UNKNOWN — approval blocked')
-   for k,v in ck.items(): add(c,'safety_checks',{'plan_id':key,'rule_name':k,'result':v,'checked_at':now()})
-   p['approval_checks']=ck
-  p.update(state=b.decision,decided_at=now(),decided_by=u['id']); changed=c.execute(update(q).where(q.c.id==key,q.c.payload==raw[0]).values(payload=json.dumps(p,allow_nan=False),**projection('operating_plans',p)))
-  if changed.rowcount!=1: fail(409,'Plan already decided')
-  add(c,'operator_decisions',{'plan_id':key,'decision':b.decision,'user':u['id'],'time':p['decided_at']}); audit(c,u['id'],b.decision+' '+key)
- # Physical dispatch deliberately not implemented.
- return p
-@app.get('/api/alerts')
-def alerts(u=Depends(allowed('operator','technician','manager','engineer'))):
- with engine.begin() as c:
-  result=[]
-  for a in rows(c,'alarms'):
-   if u['role']=='manager' and not a['service_impact']:continue
-   if u['role']=='technician':
-    ver=sorted([x for x in rows(c,'verification_records') if x.get('alarm_id')==a['id'] and x['device']==a['device'] and x['time']>=a['occurred_at']],key=lambda x:x['time'],reverse=True)
-    a={**a,'can_resolve':bool(ver and ver[0]['result']=='Pass' and a['status']=='Active')}
-   result.append(a)
-  return result
-@app.get('/api/daily')
-def daily(date:str='',u=Depends(allowed('operator','engineer','manager'))):
- date=date or day()
- with engine.begin() as c:
-  a=get(c,'water_production',date); b=get(c,'demand_targets',date); return {'day':date,'production':a['liters'] if a else None,'target':b['liters'] if b and b['approved'] else None,'status':('Met' if a['liters']>=b['liters'] else 'Not Met') if a and b and b['approved'] else 'Unavailable'}
-@app.get('/api/report')
-def report(start:str='',end:str='',u=Depends(allowed('engineer','manager'))):
- start=start or day(); end=end or day();
- try: datetime.strptime(start,'%Y-%m-%d'); datetime.strptime(end,'%Y-%m-%d')
- except ValueError: fail(422,'Invalid date format')
- if start>end: fail(422,'Invalid interval')
- with engine.begin() as c:
-  prod=[x for x in rows(c,'water_production') if start<=x['day']<=end]; energy=[x for x in rows(c,'energy_readings') if start<=x['day']<=end]; target=[x for x in rows(c,'demand_targets') if start<=x['day']<=end and x['approved']]; water=sum(x['liters'] for x in prod) if prod else None; kwh=sum(x['kwh'] for x in energy) if energy else None; complete=bool(prod and target and {x['day'] for x in prod}=={x['day'] for x in target} and len({x['day'] for x in prod})==(datetime.fromisoformat(end)-datetime.fromisoformat(start)).days+1); return add(c,'reports',{'requested_by':u['id'],'created_at':now(),'start':start,'end':end,'production_l':water,'energy_kwh':kwh,'target_l':sum(x['liters'] for x in target) if target else None,'sla_pct':round(100*water/sum(x['liters'] for x in target),2) if complete and sum(x['liters'] for x in target)>0 else None,'liters_per_kwh':round(water/kwh,3) if water is not None and kwh else None,'lcow':None,'records':prod,'telemetry': [x for x in rows(c,'telemetry') if start<=local_date(x['time'])<=end] if u['role']=='engineer' else [],'weather': [x for x in rows(c,'weather_readings') if start<=local_date(x['time'])<=end] if u['role']=='engineer' else []})
-@app.get('/api/quality')
-def quality(u=Depends(allowed('engineer','manager'))):
- with engine.begin() as c: return rows(c,'water_quality_samples')
-@app.get('/api/diagnostics')
-def diagnostics(device:str='',u=Depends(allowed('technician'))):
- with engine.begin() as c: return [x for x in rows(c,'diagnostic_logs') if not device or x['device']==device]
-class Verify(BaseModel): device:str; alarm_id:str|None=None; result:Literal['Pass','Fail']; kind:Literal['sensor','equipment']
-@app.post('/api/verify')
-def verify(b:Verify,u=Depends(allowed('technician'))):
- with engine.begin() as c:
-  d=get(c,'devices',b.device)
-  if not d or d['kind']!=b.kind: fail(422,'Device/type mismatch')
-  alarm=next((a for a in rows(c,'alarms') if a['device']==b.device and a['status']=='Active' and (not b.alarm_id or a['id']==b.alarm_id)),None)
-  if b.alarm_id and not alarm: fail(422,'Alarm/device mismatch')
-  return add(c,'verification_records',{**b.model_dump(),'alarm_id':alarm['id'] if alarm else None,'technician':u['id'],'time':now()})
-@app.post('/api/alerts/{key}/resolve')
-def resolve(key:str,u=Depends(allowed('technician'))):
- with engine.begin() as c:
-  a=get(c,'alarms',key)
-  if not a or a['status']!='Active': fail(409,'Active alarm required')
-  v=sorted([x for x in rows(c,'verification_records') if x['device']==a['device'] and x.get('alarm_id')==a['id'] and x['time']>=a['occurred_at']],key=lambda x:x['time'],reverse=True)
-  if not v or v[0]['result']!='Pass': fail(409,'Successful verification required')
-  a.update(status='Resolved',resolved_at=now()); audit(c,u['id'],'resolve '+key); return put(c,'alarms',key,a)
-@app.get('/api/history')
-def history(start:str='',end:str='',u=Depends(allowed('engineer','technician'))):
- with engine.begin() as c: return [x for x in rows(c,'alarms') if (not start or local_date(x['occurred_at'])>=start) and (not end or local_date(x['occurred_at'])<=end) and (get(c,'devices',x['device']) or {}).get('kind')=='equipment']
-@app.get('/api/admin')
-def admin(u=Depends(allowed('admin'))):
- with engine.begin() as c: return {'users':[public(x) for x in rows(c,'users')],'devices':rows(c,'devices'),'policy':get(c,'security_settings','policy')}
-class Account(BaseModel): email:str=Field(min_length=5,max_length=120); name:str=Field(min_length=1,max_length=100); role:Literal['operator','engineer','technician','admin','manager']; password:str=Field(min_length=10,max_length=128)
-@app.post('/api/users')
-def create_user(b:Account,u=Depends(allowed('admin'))):
- with engine.begin() as c:
-  if '@' not in b.email or any(x['email'].lower()==b.email.lower() for x in rows(c,'users')): fail(422,'Invalid or duplicate email')
-  a=add(c,'users',{**b.model_dump(),'password':pw(b.password),'active':True}); audit(c,u['id'],'create user '+a['id']); return public(a)
-class UserChange(BaseModel): active:bool|None=None; role:Literal['operator','engineer','technician','admin','manager']|None=None
-@app.patch('/api/users/{key}')
-def change_user(key:str,b:UserChange,u=Depends(allowed('admin'))):
- with engine.begin() as c:
-  a=get(c,'users',key)
-  if not a: fail(404,'User not found')
-  if key==u['id'] and (b.active is False or b.role not in (None,'admin')): fail(409,'Cannot remove own administration access')
-  a.update(b.model_dump(exclude_none=True)); audit(c,u['id'],'update user '+key); return public(put(c,'users',key,a))
-class Device(BaseModel): id:str=Field(pattern=r'^[a-zA-Z0-9_-]{1,50}$'); name:str=Field(min_length=1,max_length=100); kind:Literal['sensor','equipment']; active:bool=True
-@app.post('/api/devices')
-def device(b:Device,u=Depends(allowed('admin'))):
- with engine.begin() as c: audit(c,u['id'],'registry '+b.id); return put(c,'devices',b.id,b.model_dump())
-class Policy(BaseModel): session_minutes:int=Field(ge=1,le=1440)
-@app.post('/api/policy')
-def policy(b:Policy,u=Depends(allowed('admin'))):
- with engine.begin() as c: audit(c,u['id'],'security policy'); return put(c,'security_settings','policy',{**b.model_dump(),'updated_by':u['id'],'updated_at':now()})
-@app.get('/api/audit')
-def logs(start:str='',end:str='',u=Depends(allowed('admin'))):
- with engine.begin() as c: return [x for x in rows(c,'audit_logs') if (not start or local_date(x['occurred_at'])>=start) and (not end or local_date(x['occurred_at'])<=end)]
-app.mount('/',StaticFiles(directory=Path(__file__).parent/'web',html=True),name='web')
+from src.model import DURATIONS, Inputs, MATERIALS
+
+st.set_page_config(
+    page_title="AquaGent | Water Harvesting AI",
+    page_icon="💧",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+BAYES = {
+    "prior_fog": 0.35,
+    "sensor_sensitivity": 0.90,
+    "sensor_specificity": 0.90,
+    "min_fog_confidence": 0.75,
+}
+
+# --------------------------------------------------
+# DESIGN - LIGHT THEME
+# --------------------------------------------------
+
+st.markdown("""
+<style>
+:root {
+    color-scheme: light !important;
+}
+
+html, body,
+[data-testid="stAppViewContainer"],
+[data-testid="stMain"] {
+    background: #f7fafc !important;
+    color: #344054 !important;
+}
+
+[data-testid="stAppViewContainer"] {
+    background: linear-gradient(
+        150deg,#f4fbfa,#f7f9fc 65%,#f6fafb
+    ) !important;
+}
+
+.block-container {
+    max-width: 1230px;
+    padding-top: 2rem;
+    padding-bottom: 3rem;
+}
+
+[data-testid="stSidebar"],
+[data-testid="collapsedControl"] {
+    display: none;
+}
+
+/* Text visibility */
+[data-testid="stWidgetLabel"],
+[data-testid="stWidgetLabel"] *,
+[data-testid="stMarkdownContainer"],
+[data-testid="stMarkdownContainer"] p,
+[data-testid="stMarkdownContainer"] strong,
+label, label *, p, h1, h2, h3, h4 {
+    color: #344054 !important;
+}
+
+h1, h2, h3 {
+    letter-spacing: -.025em;
+}
+
+/* Main form */
+[data-testid="stForm"] {
+    background: #ffffff !important;
+    padding: 1.3rem;
+    border: 1px solid #dcebea;
+    border-radius: 20px;
+    box-shadow: 0 8px 28px #0d33400a;
+}
+
+/* Inputs */
+input, textarea,
+[data-baseweb="select"] > div,
+[data-baseweb="input"] > div,
+[data-testid="stNumberInput"] button {
+    background-color: #f0f2f6 !important;
+    color: #344054 !important;
+    border-color: #e3e7ee !important;
+}
+
+[data-baseweb="select"] *,
+[data-baseweb="input"] *,
+[data-testid="stNumberInput"] *,
+[data-testid="stSlider"] *,
+[data-testid="stCheckbox"] *,
+[data-testid="stRadio"] * {
+    color: #344054 !important;
+}
+
+/* Metrics */
+[data-testid="stMetric"] {
+    background: #ffffff !important;
+    border: 1px solid #dce8e9;
+    border-radius: 16px;
+    padding: 15px 18px;
+}
+
+[data-testid="stMetricLabel"],
+[data-testid="stMetricLabel"] *,
+[data-testid="stMetricValue"] {
+    color: #174553 !important;
+}
+
+[data-testid="stMetricValue"] {
+    font-weight: 750;
+}
+
+/* Buttons */
+.stButton button[kind="primary"],
+[data-testid="stFormSubmitButton"] button[kind="primary"] {
+    background: #e85b55 !important;
+    border-color: #e85b55 !important;
+    color: #ffffff !important;
+    border-radius: 12px;
+    font-weight: 700;
+    min-height: 3rem;
+}
+
+.stButton button,
+[data-testid="stDownloadButton"] button {
+    border-radius: 12px;
+}
+
+.stButton button *,
+[data-testid="stDownloadButton"] button * {
+    color: inherit !important;
+}
+
+/* Hero */
+.ag-hero {
+    background: linear-gradient(
+        115deg,#153342,#16646b 70%,#139f98
+    );
+    border-radius: 23px;
+    padding: 30px 36px;
+    color: white !important;
+    margin-bottom: 24px;
+    box-shadow: 0 16px 30px #0e57651c;
+}
+
+.ag-hero h1 {
+    color: white !important;
+    font-size: 2.55rem;
+    margin: 0 0 8px;
+}
+
+.ag-hero p {
+    color: #d6f3ef !important;
+    margin: 0;
+}
+
+.ag-tags {
+    display: flex;
+    gap: 9px;
+    flex-wrap: wrap;
+    margin-top: 19px;
+}
+
+.ag-tags span {
+    color: #ffffff !important;
+    background: #ffffff20;
+    border: 1px solid #ffffff30;
+    border-radius: 20px;
+    padding: 6px 12px;
+    font-size: .8rem;
+}
+
+/* Sections */
+.ag-section {
+    font-weight: 750;
+    font-size: 1.28rem;
+    color: #173744 !important;
+    margin: 27px 0 12px;
+}
+
+.ag-section span {
+    display: inline-block;
+    background: #dff2ef;
+    padding: 8px 11px;
+    border-radius: 10px;
+    color: #087f79 !important;
+    font-size: .82rem;
+    margin-right: 10px;
+}
+
+/* Recommendation */
+.ag-choice {
+    background: #e6f5f2;
+    border-left: 5px solid #11988e;
+    border-radius: 13px;
+    padding: 16px 20px;
+    color: #134a46 !important;
+    font-weight: 750;
+    font-size: 1.1rem;
+}
+
+.small-note {
+    color: #648087 !important;
+    font-size: .82rem;
+}
+
+[data-testid="stDataFrame"] {
+    background: #ffffff !important;
+}
+
+[data-testid="stExpander"] {
+    border-color: #dce4e8 !important;
+}
+
+@media(max-width:700px) {
+    .ag-hero {
+        padding: 22px;
+    }
+
+    .ag-hero h1 {
+        font-size: 2rem;
+    }
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+# --------------------------------------------------
+# SESSION STATE
+# --------------------------------------------------
+
+defaults = {
+    "runs": [],
+    "result": None,
+    "run_index": None,
+    "approval": None,
+}
+
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+# --------------------------------------------------
+# HELPER FUNCTIONS
+# --------------------------------------------------
+
+def heading(number, title):
+    st.markdown(
+        f'<div class="ag-section">'
+        f'<span>{number}</span>{title}</div>',
+        unsafe_allow_html=True
+    )
+
+
+def decide(value):
+    index = st.session_state.run_index
+
+    if index is not None and 0 <= index < len(st.session_state.runs):
+        run = st.session_state.runs[index]
+
+        if run["status"] == "SUCCESS":
+            run["operator_decision"] = value
+            st.session_state.approval = value
+
+
+# HERO SECTION
+
+st.markdown(
+    """
+    <div class="ag-hero">
+        <h1>💧 AquaGent</h1>
+        <p>
+            Intelligent atmospheric water-harvesting
+            decision support system.
+        </p>
+        <div class="ag-tags">
+            <span>Bayesian Uncertainty</span>
+            <span>Constraint Satisfaction (CSP)</span>
+            <span>Raschel Mesh</span>
+            <span>MOF-303</span>
+            <span>Operator Review</span>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+
+# --------------------------------------------------
+# ENVIRONMENT AND COLLECTOR INPUTS
+# --------------------------------------------------
+
+heading("01", "Environment & collector inputs")
+
+with st.form("conditions"):
+
+    weather, sensor, limits = st.columns(3, gap="large")
+
+    with weather:
+        st.markdown("**🌦️ Weather**")
+
+        humidity = st.slider(
+            "Relative humidity (%)",
+            0, 100, 85
+        )
+
+        temperature = st.slider(
+            "Temperature (°C)",
+            -10, 55, 25
+        )
+
+        wind = st.slider(
+            "Wind speed (m/s)",
+            0.0, 15.0, 3.0, 0.5
+        )
+
+    with sensor:
+        st.markdown("**📡 Sensors & safety**")
+
+        fog = st.selectbox(
+            "Fog sensor reading",
+            ["Detected", "Not detected", "Missing"]
+        )
+
+        missing_humidity = st.checkbox(
+            "Humidity sensor missing"
+        )
+
+        missing_temp = st.checkbox(
+            "Temperature sensor missing"
+        )
+
+        safety = st.checkbox(
+            "Plant safety checks passed",
+            value=True
+        )
+
+    with limits:
+        st.markdown("**⚡ Operating limits**")
+
+        energy = st.number_input(
+            "Available energy (demo kWh)",
+            min_value=0.0,
+            max_value=100.0,
+            value=5.0,
+            step=0.5
+        )
+
+        hours = st.selectbox(
+            "Maximum duration (hours)",
+            list(DURATIONS),
+            index=2
+        )
+
+    st.divider()
+
+    st.markdown("**🔬 Collector specifications**")
+
+    a, b, c, d = st.columns(4)
+
+    with a:
+        mesh_area = st.number_input(
+            "Mesh area (m²)",
+            min_value=0.1,
+            value=2.0,
+            step=0.5
+        )
+
+    with b:
+        efficiency = st.number_input(
+            "Mesh efficiency (0–1)",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.30,
+            step=0.05
+        )
+
+    with c:
+        lwc = st.number_input(
+            "Fog LWC (g/m³)",
+            min_value=0.0,
+            value=0.20,
+            step=0.05,
+            help="Assumed liquid-water content of fog."
+        )
+
+    with d:
+        mof_mass = st.number_input(
+            "MOF-303 mass (kg)",
+            min_value=0.1,
+            value=1.0,
+            step=0.5
+        )
+
+    submitted = st.form_submit_button(
+        "✦ Analyze & recommend plan",
+        type="primary",
+        use_container_width=True
+    )
+
+
+# --------------------------------------------------
+# RUN AI AGENT
+# --------------------------------------------------
+
+if submitted:
+
+    reading = {
+        "Detected": True,
+        "Not detected": False,
+        "Missing": None
+    }[fog]
+
+    data = Inputs(
+        humidity=None if missing_humidity else humidity,
+        temperature_c=None if missing_temp else temperature,
+        fog_observed=reading,
+        energy_budget_kwh=energy,
+        max_hours=hours,
+        safety_ok=safety,
+        wind_m_s=wind,
+        mesh_area_m2=mesh_area,
+        mesh_efficiency=efficiency,
+        fog_lwc_g_m3=lwc,
+        mof_mass_kg=mof_mass,
+        **BAYES
+    )
+
+    result = evaluate(data)
+
+    st.session_state.result = result
+    st.session_state.approval = None
+
+    best = result.get("recommended") or {}
+
+    run_no = len(st.session_state.runs) + 1
+
+    st.session_state.runs.append({
+        "run": run_no,
+        "timestamp": datetime.now().strftime(
+            "%Y-%m-%d %H:%M:%S"
+        ),
+        "status": result["status"],
+        "fog_probability": result["fog_probability"],
+        "method": best.get("method", ""),
+        "hours": best.get("hours", ""),
+        "water_l_demo": best.get(
+            "water_liters_demo", ""
+        ),
+        "energy_kwh_demo": best.get(
+            "energy_kwh_demo", ""
+        ),
+        "operator_decision": (
+            "PENDING"
+            if result["status"] == "SUCCESS"
+            else "N/A"
+        ),
+        "explanation": result.get("explanation", ""),
+        "warnings": "; ".join(
+            result.get("warnings", [])
+        ),
+        "excluded": "; ".join(
+            f"{method}: {', '.join(reasons)}"
+            for method, reasons
+            in result.get("excluded", {}).items()
+        ),
+        "mesh_area_m2": mesh_area,
+        "mesh_efficiency": efficiency,
+        "fog_lwc_g_m3": lwc,
+        "mof_mass_kg": mof_mass,
+    })
+
+    st.session_state.run_index = (
+        len(st.session_state.runs) - 1
+    )
+
+
+# --------------------------------------------------
+# DISPLAY RESULTS
+# --------------------------------------------------
+
+result = st.session_state.result
+
+if result is not None:
+
+    heading("02", "Bayesian uncertainty analysis")
+
+    probability = result.get("fog_probability")
+
+    if probability is None:
+        st.error(
+            "Required input values are invalid or missing."
+        )
+
+    else:
+        m, bar = st.columns([1, 2])
+
+        with m:
+            st.metric(
+                "Estimated probability of fog",
+                f"{probability * 100:.1f}%"
+            )
+
+        with bar:
+            st.markdown("**Bayesian posterior**")
+            st.progress(float(probability))
+
+            st.caption(
+                "Estimated from the fog sensor and "
+                "fixed simulation assumptions."
+            )
+
+    for warning in result.get("warnings", []):
+        st.warning(warning)
+
+    heading("03", "AI recommendation & plan comparison")
+
+    if result["status"] != "SUCCESS":
+
+        if result["status"] == "SENSOR_WARNING":
+            st.error(result["explanation"])
+        else:
+            st.warning(result["explanation"])
+
+    else:
+
+        best = result["recommended"]
+
+        material = MATERIALS.get(
+            best["method"], ""
+        )
+
+        st.markdown(
+            f'<div class="ag-choice">'
+            f'✓ {best["method"]} · {best["hours"]} hour(s)'
+            f'<div class="small-note">{material}</div>'
+            f'</div>',
+            unsafe_allow_html=True
+        )
+
+        w, e, s = st.columns(3)
+
+        w.metric(
+            "Estimated water · demo",
+            f'{best["water_liters_demo"]:.3f} L'
+        )
+
+        e.metric(
+            "Energy · demo",
+            f'{best["energy_kwh_demo"]:.2f} kWh'
+        )
+
+        s.metric(
+            "Decision score · demo",
+            f'{best["score_demo"]:.3f}'
+        )
+
+        st.write(
+            "**Decision explanation:**",
+            result["explanation"]
+        )
+
+        with st.expander(
+            "Compare feasible CSP plans",
+            expanded=True
+        ):
+
+            candidates = result.get("candidates", [])
+
+            st.dataframe(
+                candidates,
+                hide_index=True,
+                use_container_width=True
+            )
+
+            if candidates:
+
+                chart = [
+                    {
+                        "Plan": f'{item["method"]} · {item["hours"]}h',
+                        "Water (demo L)": item["water_liters_demo"]
+                    }
+                    for item in candidates
+                ]
+
+                st.bar_chart(
+                    chart,
+                    x="Plan",
+                    y="Water (demo L)",
+                    color="#078780"
+                )
+
+    if result.get("excluded"):
+
+        with st.expander(
+            "Why were methods excluded?",
+            expanded=True
+        ):
+
+            for method, reasons in result["excluded"].items():
+                st.warning(
+                    f'{method}: '
+                    f'{", ".join(reasons) or "No feasible assignment"}'
+                )
+
+
+    # --------------------------------------------------
+    # OPERATOR REVIEW - FIXED
+    # --------------------------------------------------
+
+    heading("04", "Operator review")
+
+    if result["status"] == "SUCCESS":
+
+        yes, no = st.columns(2)
+
+        with yes:
+            if st.button(
+                "✓ Approve recommendation",
+                type="primary",
+                use_container_width=True
+            ):
+                decide("APPROVED")
+                st.rerun()
+
+        with no:
+            if st.button(
+                "✕ Reject recommendation",
+                use_container_width=True
+            ):
+                decide("REJECTED")
+                st.rerun()
+
+        if st.session_state.approval == "APPROVED":
+            st.success("Operator decision: APPROVED")
+
+        elif st.session_state.approval == "REJECTED":
+            st.warning("Operator decision: REJECTED")
+
+        else:
+            st.info("Awaiting operator decision.")
+
+    else:
+        st.info(
+            "No plan available for operator approval."
+        )
+
+
+# --------------------------------------------------
+# PLANT DASHBOARD AND RUN HISTORY
+# --------------------------------------------------
+
+heading("05", "Plant dashboard & run history")
+
+rows = st.session_state.runs
+
+m1, m2, m3, m4 = st.columns(4)
+
+m1.metric("Total runs", len(rows))
+
+m2.metric(
+    "Recommended",
+    sum(r["status"] == "SUCCESS" for r in rows)
+)
+
+m3.metric(
+    "Sensor warnings",
+    sum(r["status"] == "SENSOR_WARNING" for r in rows)
+)
+
+m4.metric(
+    "No feasible plans",
+    sum(r["status"] == "NO_FEASIBLE_METHOD" for r in rows)
+)
+
+if rows:
+
+    display = []
+
+    for r in reversed(rows):
+
+        p = r["fog_probability"]
+
+        display.append({
+            "Run": r["run"],
+            "Time": r["timestamp"],
+            "Status": r["status"],
+            "Fog probability": (
+                f"{p * 100:.2f}%"
+                if p is not None
+                else "—"
+            ),
+            "Method": r["method"] or "—",
+            "Hours": r["hours"] or "—",
+            "Demo water (L)": r["water_l_demo"],
+            "Demo energy (kWh)": r["energy_kwh_demo"],
+            "Operator decision": r["operator_decision"]
+        })
+
+    st.dataframe(
+        display,
+        hide_index=True,
+        use_container_width=True
+    )
+
+    with st.expander("Inspect run details"):
+
+        number = st.selectbox(
+            "Run number",
+            [r["run"] for r in reversed(rows)]
+        )
+
+        chosen = next(
+            r for r in rows
+            if r["run"] == number
+        )
+
+        st.write(
+            "**Explanation:**",
+            chosen["explanation"]
+        )
+
+        st.write(
+            "**Operator decision:**",
+            chosen["operator_decision"]
+        )
+
+        if chosen["warnings"]:
+            st.warning(chosen["warnings"])
+
+        if chosen["excluded"]:
+            st.info(chosen["excluded"])
+
+    output = io.StringIO()
+
+    writer = csv.DictWriter(
+        output,
+        fieldnames=list(rows[0].keys())
+    )
+
+    writer.writeheader()
+    writer.writerows(rows)
+
+    left, right = st.columns(2)
+
+    with left:
+        st.download_button(
+            "↓ Download history (CSV)",
+            output.getvalue().encode("utf-8-sig"),
+            file_name="aquagent_run_history.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+    with right:
+        if st.button(
+            "⌫ Clear run history",
+            use_container_width=True
+        ):
+            st.session_state.runs = []
+            st.session_state.result = None
+            st.session_state.run_index = None
+            st.session_state.approval = None
+            st.rerun()
+
+else:
+    st.caption(
+        "No experiments recorded yet. "
+        "Run the AI agent to see results here."
+    )
+
+
+# --------------------------------------------------
+# RESEARCH ASSUMPTIONS
+# --------------------------------------------------
+
+with st.expander("Research assumptions & model limitations"):
+
+    st.caption(
+        "This is a course simulation, not an operational control system. "
+        "Fog LWC, mesh efficiency, sensor reliability, energy rates and "
+        "operating thresholds are assumptions. MOF-303 yield is scaled "
+        "from a published daily result; partial-cycle yield is not "
+        "physically validated for Jeddah. Approval does not operate equipment."
+    )

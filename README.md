@@ -23,7 +23,7 @@ CS3081AI/
 │   ├── Lab3/                 Propositional logic: Python puzzles + report
 │   └── Lab4/                 Bayesian network notebook (pgmpy) + report
 ├── Projects/
-│   ├── AquaGent/                     AquaGent Web: code, tests and screenshots
+│   ├── AquaGent/                     Project code, tests and analysis
 │   ├── AquaGent_ACL_Report/          Technical report (ACL format)
 │   ├── AquaGent_updated_v56/         Final presentation slides
 │   └── AquaGent_Poster2_A1/          A1 poster
@@ -32,12 +32,11 @@ CS3081AI/
 
 ## Course project: AquaGent
 
-AquaGent is a web application for atmospheric water harvesting. It recommends a fog collector, a MOF-303
-sorbent bed or no plan, using **Bayesian inference** to estimate fog from uncertain sensor evidence and a
-**constraint satisfaction** search to keep only plans that respect safety, time and energy limits.
-The current version is a full-stack app (FastAPI, SQLite, HTML/CSS/JS) with five role workspaces
-(operator, engineer, technician, administrator, manager) and 69 tests.
+AquaGent is a decision-support agent that recommends a fog collector, a MOF-303 sorbent bed or no plan
+for collecting water from air. It uses **Bayesian inference** to estimate fog from uncertain sensor
+evidence and a **constraint satisfaction** search to keep only plans that respect safety, time and energy
+limits. Built with Python and Streamlit, with 45 unit tests.
 
-Code: [`Projects/AquaGent/`](Projects/AquaGent/) · Standalone repository: [Zalameri/aquagent](https://github.com/Zalameri/aquagent)
+Code: [`Projects/AquaGent/`](Projects/AquaGent/) · Web version (CS3151): [Zalameri/aquagent](https://github.com/Zalameri/aquagent)
 
 The Lab 1 market study for Software Engineering lives in the `Software-Engineering` repository.
