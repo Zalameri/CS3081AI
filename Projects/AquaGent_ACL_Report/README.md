@@ -1,10 +1,9 @@
 # AquaGent: Technical Report
 
-*AquaGent: An Explainable Decision-Support Agent for Selecting Atmospheric Water Harvesting Technologies
-under Uncertainty and Constraints*, written in the ACL paper format (8 pages).
+*AquaGent: Smart Atmospheric Water Harvesting Management System*, written in the ACL paper format (5 pages).
 
 It covers the problem, related work, the Bayesian fog estimate, the constraint-based plan search,
-the experiments and the limitations.
+the comparison with a fixed rule, the difficult cases and the limitations.
 
 | File | Description |
 |---|---|

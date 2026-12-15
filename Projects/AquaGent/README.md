@@ -8,11 +8,11 @@
 ![Tests](https://img.shields.io/badge/tests-45%20passing-2f8a4d)
 ![AI](https://img.shields.io/badge/AI-Bayesian%20inference%20%2B%20CSP-242379)
 
-CS3081 Artificial Intelligence · Effat University · Fall 2026 · Instructor: Dr. Naila Marir
+CS3081 Artificial Intelligence · Effat University · Fall 2026 · Instructor: Dr. Naila Marir · Group 4, Section 2
 
 > This folder is the **CS3081 Artificial Intelligence** version. The later full-stack web version for CS3151 Software Engineering is in [Software-Engineering/Project/AquaGent_Web](https://github.com/Zalameri/Software-Engineering/tree/main/Project/AquaGent_Web). Standalone repository: [Zalameri/aquagent](https://github.com/Zalameri/aquagent).
 
-**[🌐 Interactive demo](https://zalameri.github.io/aquagent/)** · **[📁 Portfolio case study](https://zalameri.github.io/project.html?p=aquagent)** · **[📄 Technical report (PDF)](report/AquaGent_ACL_Report.pdf)**
+**[🌐 Interactive demo](https://zalameri.github.io/aquagent/)** · **[📁 Portfolio case study](https://zalameri.github.io/project.html?p=aquagent)** · **[📄 Technical report (PDF)](report/AquaGent_ACL_Report.pdf)** · **[🎬 Video](https://drive.google.com/file/d/1YX9yP3J1CKTeumoYs3nWdMf3Q4BHpOXA/view)**
 
 > All water and energy values are **simulation estimates** from stated assumptions. They are not field measurements and must not be used for real equipment decisions.
 
@@ -119,8 +119,9 @@ On Windows PowerShell the same commands work; use `py` instead of `python` if ne
 python -m unittest discover -s tests -v        # 45 unit tests
 python -m experiments.run_simulation           # 10 scenarios → experiments/results.csv
 python -m experiments.compare_baseline         # fixed-rule baseline vs agent → experiments/baseline_comparison.csv
+python -m experiments.difficult_cases          # difficult cases and report figures → experiments/figures/
 python analysis/generate_analysis.py           # scenarios + sensitivity sweeps → analysis/data/*.csv
-python analysis/make_report_figures.py         # report figures → report/source/figures/
+python analysis/make_report_figures.py         # README figures → report/source/figures/
 ```
 
 | Scenario | P(fog) | Result | Water (L, sim.) | Energy (kWh) |
@@ -187,15 +188,15 @@ Projects/AquaGent/
 │   ├── csp.py                  constraints and backtracking search
 │   └── decision.py             agent pipeline, scoring, explanations
 ├── tests/                      45 unit tests
-├── experiments/                10 reproducible scenarios, baseline comparison, CSV results
+├── experiments/                10 reproducible scenarios, baseline comparison, difficult cases, CSV results
 ├── analysis/
 │   ├── generate_analysis.py    scenarios and sensitivity sweeps → data/*.csv
-│   ├── make_report_figures.py  report figures from the CSV files
+│   ├── make_report_figures.py  README figures from the CSV files
 │   ├── data/                   scenario_results, sensitivity_values, energy_budget_sensitivity
 │   └── figures/                quick-look charts
 ├── report/
-│   ├── AquaGent_ACL_Report.pdf technical report (ACL format, 8 pages)
-│   └── source/                 LaTeX source (ACL template), bibliography, figures
+│   ├── AquaGent_ACL_Report.pdf technical report (ACL format, 5 pages)
+│   └── source/                 LaTeX source (ACL template) and figures
 ├── docs/                       AI methods, scientific assumptions, changelog, screenshots
 ├── assets/                     README images
 └── requirements.txt
@@ -219,10 +220,10 @@ Projects/AquaGent/
 
 | Member | Contribution |
 |---|---|
-| **Zainab Alameri** ([@Zalameri](https://github.com/Zalameri)) | Equal share — all parts done jointly |
-| **Abubaker Baobaid** | Equal share — all parts done jointly |
+| **Zainab Alameri** ([@Zalameri](https://github.com/Zalameri)) | Literature review, Bayesian inference, agent design, and documentation |
+| **Abubaker Baobaid** | System development, CSP-based decision-making, testing, and performance evaluation |
 
-Both members worked together on every part of the project — literature review, agent design, Bayesian model, CSP, interface, tests, experiments and report — and shared the work equally.
+Both members contributed to the project development and review.
 
 ---
 
@@ -233,4 +234,4 @@ Both members worked together on every part of the project — literature review,
 - Russell, S. & Norvig, P. (2021). *Artificial Intelligence: A Modern Approach*, 4th ed. Pearson.
 - Full reference list in the [technical report](report/AquaGent_ACL_Report.pdf).
 
-Built with Python, Streamlit, NumPy and Matplotlib. Literature search with Elicit. Use of generative AI assistance is declared in the technical report, as required by the course's academic-integrity policy.
+Built with Python, Streamlit, NumPy and Matplotlib. Literature search with Elicit. ChatGPT and Claude were also used. What they were used for, including help with parts of the code, is declared in the technical report.
