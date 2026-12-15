@@ -1,0 +1,11 @@
+scenario,baseline_status,baseline_method,baseline_hours,baseline_feasible,baseline_water_l,baseline_energy_kwh,agent_status,agent_method,agent_hours,agent_feasible,agent_water_l,agent_energy_kwh
+Fog detected,SUCCESS,Fog Collector,4,1,2.865,0.4,SUCCESS,Fog Collector,4,1,2.865,0.4
+Fog absent,SUCCESS,MOF Collector,4,1,0.035,4.8,SUCCESS,MOF Collector,4,1,0.035,4.8
+Fog sensor missing,SUCCESS,MOF Collector,4,1,0.035,4.8,SUCCESS,MOF Collector,4,1,0.035,4.8
+Low humidity,SUCCESS,MOF Collector,4,1,0.035,4.8,SUCCESS,MOF Collector,4,1,0.035,4.8
+No energy,NO_FEASIBLE_METHOD,,0,0,0,0,NO_FEASIBLE_METHOD,,0,0,0,0
+Unsafe,NO_FEASIBLE_METHOD,,0,0,0,0,NO_FEASIBLE_METHOD,,0,0,0,0
+Missing humidity,SENSOR_WARNING,,0,0,0,0,SENSOR_WARNING,,0,0,0,0
+Invalid humidity,SENSOR_WARNING,,0,0,0,0,SENSOR_WARNING,,0,0,0,0
+Low sensitivity,SUCCESS,Fog Collector,4,0,0,0.4,SUCCESS,MOF Collector,4,1,0.035,4.8
+Tight energy,NO_FEASIBLE_METHOD,,0,0,0,0,SUCCESS,Fog Collector,2,1,1.432,0.2

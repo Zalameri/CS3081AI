@@ -118,6 +118,7 @@ On Windows PowerShell the same commands work; use `py` instead of `python` if ne
 ```bash
 python -m unittest discover -s tests -v        # 45 unit tests
 python -m experiments.run_simulation           # 10 scenarios → experiments/results.csv
+python -m experiments.compare_baseline         # fixed-rule baseline vs agent → experiments/baseline_comparison.csv
 python analysis/generate_analysis.py           # scenarios + sensitivity sweeps → analysis/data/*.csv
 python analysis/make_report_figures.py         # report figures → report/source/figures/
 ```
@@ -136,6 +137,16 @@ python analysis/make_report_figures.py         # report figures → report/sourc
 | Tight energy (0.2 kWh) | 0.829 | Fog 2 h | 1.432 | 0.2 |
 
 The 10 scenarios are hand-designed test cases, not a statistical sample, so no "accuracy" is reported from them. The 45/45 figure is a software test pass count.
+
+**Baseline comparison.** `experiments/compare_baseline.py` runs a fixed rule on the same 10 inputs: use fog if the sensor says fog, otherwise MOF, for 4 hours, with the same input checks and safety, time and energy guards but no Bayesian update and no search. A plan counts as feasible only if it passes all of the agent's constraints.
+
+| Scenario | Baseline | AquaGent |
+|---|---|---|
+| Low sensitivity (s = 0.55) | Fog 4 h, **fails** the fog-probability constraint | MOF 4 h, feasible |
+| Tight energy (0.2 kWh) | `NO_FEASIBLE_METHOD` (4 h needs 0.4 kWh) | Fog 2 h, feasible (1.432 L) |
+| Other 8 scenarios | same result as the agent | same result as the baseline |
+
+Feasible plans: **AquaGent 6 / 10, baseline 4 / 10**. The gain comes from the two parts the baseline lacks: the Bayesian check of the sensor and the CSP search over shorter durations.
 
 ---
 
@@ -176,7 +187,7 @@ Projects/AquaGent/
 │   ├── csp.py                  constraints and backtracking search
 │   └── decision.py             agent pipeline, scoring, explanations
 ├── tests/                      45 unit tests
-├── experiments/                10 reproducible scenarios + results.csv
+├── experiments/                10 reproducible scenarios, baseline comparison, CSV results
 ├── analysis/
 │   ├── generate_analysis.py    scenarios and sensitivity sweeps → data/*.csv
 │   ├── make_report_figures.py  report figures from the CSV files
